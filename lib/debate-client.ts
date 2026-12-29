@@ -11,28 +11,48 @@ const BYOK_HEADER = 'x-gemini-api-key'
 export type PeerContext = { advocate?: string; critic?: string }
 
 /** Reads an NDJSON response body and dispatches each parsed event. */
-async function consume(res: Response, onEvent: EventHandler): Promise<void> {
-  if (!res.body) throw new Error('The server returned no stream.')
+async function consume(res: Response, onEvent: EventHandler, signal?: AbortSignal): Promise<void> {
+  const interrupted = () => new Error('Debate stream ended unexpectedly. Please retry.')
+  if (!res.body) throw interrupted()
   const reader = res.body.getReader()
-  const decoder = new TextDecoder()
+  const decoder = new TextDecoder('utf-8', { fatal: true })
+  const cancel = () => { void reader.cancel().catch(() => {}) }
+  signal?.addEventListener('abort', cancel, { once: true })
   let buffer = ''
-
-  for (;;) {
-    const { value, done } = await reader.read()
-    if (done) break
-    buffer += decoder.decode(value, { stream: true })
-
-    let newline: number
-    while ((newline = buffer.indexOf('\n')) >= 0) {
-      const line = buffer.slice(0, newline).trim()
-      buffer = buffer.slice(newline + 1)
-      if (!line) continue
+  try {
+    for (;;) {
+      signal?.throwIfAborted()
+      const { value, done } = await reader.read().catch(() => {
+        signal?.throwIfAborted()
+        throw interrupted()
+      })
+      signal?.throwIfAborted()
       try {
-        onEvent(JSON.parse(line) as DebateEvent)
+        buffer += decoder.decode(value, { stream: !done })
       } catch {
-        // Ignore a malformed line; keep the stream alive.
+        throw interrupted()
       }
+      const lines = buffer.split('\n')
+      buffer = done ? '' : lines.pop()!
+      for (const line of lines) {
+        if (!line.trim()) continue
+        let event: DebateEvent
+        try {
+          event = JSON.parse(line)
+        } catch {
+          throw interrupted()
+        }
+        if (typeof event?.type !== 'string') throw interrupted()
+        signal?.throwIfAborted()
+        onEvent(event)
+        if (event.type === 'done') return
+      }
+      if (done) throw interrupted()
     }
+  } finally {
+    signal?.removeEventListener('abort', cancel)
+    cancel()
+    reader.releaseLock()
   }
 }
 
@@ -73,7 +93,7 @@ export async function startDebate(
   apiKey?: string,
 ): Promise<void> {
   const res = await post('/api/debate', { proposition }, signal, apiKey)
-  await consume(res, onEvent)
+  await consume(res, onEvent, signal)
 }
 
 /** Re-runs a single agent after a failure. */
@@ -86,5 +106,5 @@ export async function retryAgent(
   context?: PeerContext,
 ): Promise<void> {
   const res = await post('/api/debate/agent', { proposition, agent, context }, signal, apiKey)
-  await consume(res, onEvent)
+  await consume(res, onEvent, signal)
 }

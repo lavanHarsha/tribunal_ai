@@ -89,7 +89,10 @@ a { color:inherit; text-decoration:none; }
 .timeline-step>span:first-child { display:grid; place-items:center; width:27px; height:27px; border:1px solid var(--border); background:var(--background); }
 .timeline-step.done { color:var(--foreground); }
 .timeline-step.done>span:first-child { background:var(--foreground); color:var(--background); border-color:var(--foreground); }
-.agents-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:14px; align-items:start; }
+.agents-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px; align-items:start; }
+.debate-view,.focus-content { overflow-wrap:anywhere; }
+.topbar-title { min-width:0; }
+.agent-head,.verdict-label { flex-wrap:wrap; gap:8px; }
 .agent-card { min-height:430px; position:relative; display:flex; flex-direction:column; border:1px solid var(--border); background:var(--card); transition:border-color .2s, transform .2s, box-shadow .2s; outline:none; cursor:pointer; }
 .agent-card:hover,.agent-card:focus-visible { border-color:var(--foreground); transform:translateY(-2px); box-shadow:0 4px 16px -4px rgba(0,0,0,.08); }
 .agent-head { justify-content:space-between; padding:16px 18px; border-bottom:1px solid var(--border); }
@@ -123,7 +126,11 @@ a { color:inherit; text-decoration:none; }
 .error-state { color:var(--muted-foreground); font-size:13px; }
 .error-state p { margin-bottom:15px; }
 .retry { border:1px solid var(--border); background:transparent; padding:8px 10px; display:flex; align-items:center; gap:7px; font-size:11px; }
-.retry:hover { background:var(--muted); }
+.retry:hover:not(:disabled) { background:var(--muted); }
+.retry:disabled { opacity:.55; cursor:default; }
+.retry:focus-visible { outline:2px solid var(--foreground); outline-offset:3px; }
+.verdict-error .retry { margin-top:12px; }
+.error-state + .markdown { margin-top:16px; }
 .verdict { margin-top:30px; border-top:2px solid var(--foreground); padding-top:17px; }
 .verdict-label { gap:8px; font:10px var(--font-mono); letter-spacing:.1em; }
 .verdict-grid { display:grid; grid-template-columns:1.3fr 1fr; gap:50px; margin-top:20px; }

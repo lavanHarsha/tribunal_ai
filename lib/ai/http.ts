@@ -19,15 +19,11 @@ export async function parseJsonBody(
   }
 }
 
-/** Returns a 503 Response when the server is missing required default provider keys. */
+/** The router can serve every stage with one configured provider. */
 export function requireApiKey(): Response | null {
-  const missing: string[] = []
-  if (!getGroqApiKey()) missing.push('GROQ_API_KEY')
-  if (!getNvidiaApiKey()) missing.push('NVIDIA_API_KEY')
-  if (!getGeminiApiKey()) missing.push('GEMINI_API_KEY')
-  if (missing.length === 0) return null
+  if (getGroqApiKey() || getNvidiaApiKey() || getGeminiApiKey()) return null
   return Response.json(
-    { error: `Server is missing required environment variables: ${missing.join(', ')}. Configure them in .env.local or provide a BYOK Gemini key.` },
+    { error: 'Configure a server provider or supply a Gemini key in Settings.' },
     { status: 503 },
   )
 }
@@ -37,17 +33,11 @@ export const BYOK_HEADER = 'x-gemini-api-key'
 
 /**
  * Reads an optional user-supplied Gemini key from the request header.
- * Returns null when absent or implausible. The value is used server-side for
+ * Returns null only when absent. The value is used server-side for
  * this request only — never logged, stored, or echoed back.
  */
 export function readUserApiKey(req: Request): string | null {
-  const raw = req.headers.get(BYOK_HEADER)
-  if (!raw) return null
-  const key = raw.trim()
-  // Gemini keys are ~39+ chars; reject anything clearly not a key without
-  // hard-coding a prefix (formats vary between AI Studio and Cloud).
-  if (key.length < 20 || key.length > 300) return null
-  return key
+  return req.headers.get(BYOK_HEADER)?.trim() ?? null
 }
 
 /**
@@ -55,8 +45,11 @@ export function readUserApiKey(req: Request): string | null {
  * Returns null when it is safe to proceed, or a 503 Response when neither exists.
  */
 export function requireAnyApiKey(userKey: string | null): Response | null {
-  if (userKey) return null
-  return requireApiKey()
+  if (userKey === null) return requireApiKey()
+  if (userKey.length < 20 || userKey.length > 300) {
+    return Response.json({ error: 'Check your Gemini key in Settings.' }, { status: 400 })
+  }
+  return null
 }
 
 /** Builds a streaming NDJSON Response wired to the client's abort signal. */

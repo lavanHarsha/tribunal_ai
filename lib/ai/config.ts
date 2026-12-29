@@ -46,6 +46,9 @@ export type AiContext = { apiKey?: string | null }
 
 /** Retry policy for transient failures only. */
 export const MAX_RETRIES = 2
+export const MAX_PROVIDER_REQUESTS = 1 + MAX_RETRIES
+// Four sequential stages (the two arguments run in parallel) fit the 120s route.
+export const PROVIDER_DEADLINE_MS = 27_000
 export const RETRY_BASE_DELAY_MS = 600
 
 /** Returns trimmed provider API keys, or null when missing/blank. */
@@ -61,7 +64,7 @@ export function getNvidiaApiKey(): string | null {
 
 export function getGeminiApiKey(): string | null {
   const key = process.env.GEMINI_API_KEY?.trim()
-  return key ? key : null
+  return key && !key.startsWith('AQ.') ? key : null
 }
 
 export function getApiKey(): string | null {

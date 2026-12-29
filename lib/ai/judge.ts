@@ -1,7 +1,7 @@
 import { Type, generateJson } from './provider'
 import { JUDGE_MAX_OUTPUT_TOKENS, JUDGE_TEMPERATURE, type AiContext } from './config'
 import type { JudgeVerdict, Role } from './types'
-import { ROLES } from './types'
+import { readConfidence, ROLES } from './types'
 
 const JUDGE_SYSTEM = `You are the JUDGE of a three-way analytical tribunal.
 You receive one proposition and the outputs of three independent agents:
@@ -19,7 +19,7 @@ Deliver two layers of output:
 Rules:
 - Do NOT simply vote or count sides. Weigh the actual quality of reasoning and evidence.
 - Judge arguments on their merits; do not blindly trust any single agent, and give real weight to the Auditor.
-- Be decisive but calibrated. Assign "confidence" (0-100) that honestly reflects the balance of the arguments.
+- Give "confidence" as your numeric estimate from 0 to 100 inclusive. A value of 1 means one percent. Use 100 for full confidence.
 - Keep every field concise and grounded strictly in what the agents produced. Never fabricate facts.
 - "winner" is the position that better survives scrutiny: "advocate", "critic", or "draw".`.trim()
 
@@ -28,7 +28,7 @@ const VERDICT_SCHEMA = {
   type: Type.OBJECT,
   properties: {
     winner: { type: Type.STRING, enum: ['advocate', 'critic', 'draw'] },
-    confidence: { type: Type.NUMBER },
+    confidence: { type: Type.NUMBER, minimum: 0, maximum: 100 },
     verdict: { type: Type.STRING },
     summary: { type: Type.STRING },
     keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
@@ -76,7 +76,6 @@ function str(value: unknown, fallback = ''): string {
 
 /**
  * Validates and sanitizes the raw model output into a trustworthy JudgeVerdict.
- * Never trusts model-generated fields blindly; coerces/clamps every value.
  */
 export function sanitizeVerdict(raw: unknown): JudgeVerdict {
   const obj = (raw ?? {}) as Record<string, unknown>
@@ -86,15 +85,6 @@ export function sanitizeVerdict(raw: unknown): JudgeVerdict {
     winnerRaw === 'draw' || (ROLES as readonly string[]).includes(winnerRaw)
       ? (winnerRaw as JudgeVerdict['winner'])
       : 'draw'
-
-  const confidenceNum = Number(obj.confidence)
-  // Accept 0..1 or 0..100, clamp to a 0..100 integer.
-  const normalized = Number.isFinite(confidenceNum)
-    ? confidenceNum <= 1
-      ? confidenceNum * 100
-      : confidenceNum
-    : 50
-  const confidence = Math.max(0, Math.min(100, Math.round(normalized)))
 
   const concerns = Array.isArray(obj.factualConcerns)
     ? obj.factualConcerns.filter((c): c is string => typeof c === 'string' && c.trim().length > 0).map((c) => c.trim())
@@ -106,7 +96,7 @@ export function sanitizeVerdict(raw: unknown): JudgeVerdict {
 
   return {
     winner,
-    confidence,
+    confidence: readConfidence(obj.confidence),
     verdict: str(obj.verdict, 'Verdict unavailable.'),
     // Tolerate the older field name so debates saved before this change still render.
     summary: str(obj.summary, str(obj.reasoning, '')),

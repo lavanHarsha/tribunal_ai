@@ -1,6 +1,6 @@
 'use client'
 
-import type { SavedDebate } from './ai/types'
+import { readConfidence, type SavedDebate } from './ai/types'
 
 const STORAGE_KEY = 'tribunal.history.v1'
 const MAX_ITEMS = 25
@@ -12,7 +12,16 @@ export function loadHistory(): SavedDebate[] {
     const raw = window.localStorage.getItem(STORAGE_KEY)
     if (!raw) return []
     const parsed: unknown = JSON.parse(raw)
-    return Array.isArray(parsed) ? (parsed as SavedDebate[]) : []
+    if (!Array.isArray(parsed)) return []
+    return (parsed as SavedDebate[]).filter(d => d?.id && d.contents).map(d => ({
+      ...d,
+      errors: d.errors ?? {},
+      verdict: d.verdict ? {
+        ...d.verdict,
+        confidence: readConfidence(d.verdict.confidence),
+        factualConcerns: d.verdict.factualConcerns ?? [],
+      } : null,
+    }))
   } catch {
     return []
   }

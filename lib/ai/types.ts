@@ -12,11 +12,17 @@ export function isRole(value: unknown): value is Role {
   return typeof value === 'string' && (ROLES as readonly string[]).includes(value)
 }
 
+/** Shared by live verdicts and v1 browser history. */
+export function readConfidence(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100
+    ? value : null
+}
+
 /** Structured, validated output produced by the Judge. */
 export type JudgeVerdict = {
   winner: Role | 'draw'
-  /** 0-100 integer confidence in the verdict. */
-  confidence: number
+  /** Judge model's estimate on a 0–100 scale, when available. */
+  confidence: number | null
   /** Short headline verdict (a few words) shown as the Judge's title. */
   verdict: string
   /** The proper synthesis: a clear 3-5 sentence summary shown first. */
@@ -47,10 +53,12 @@ export type DebateEvent =
   | { type: 'error'; message: string }
   | { type: 'done' }
 
-/** A completed debate persisted to the browser's history (localStorage). */
+/** A complete or interrupted debate persisted to browser history. */
 export type SavedDebate = {
   id: string
   proposition: string
+  refined?: string
+  judgeError?: string
   createdAt: number
   contents: Record<Role, string>
   errors: Partial<Record<Role, string>>

@@ -7,7 +7,8 @@ import {
   GROQ_MODEL,
   JUDGE_MAX_OUTPUT_TOKENS,
   JUDGE_TEMPERATURE,
-  MAX_RETRIES,
+  MAX_PROVIDER_REQUESTS,
+  PROVIDER_DEADLINE_MS,
   NVIDIA_MODEL,
   RETRY_BASE_DELAY_MS,
   TRIAGE_MAX_OUTPUT_TOKENS,
@@ -19,7 +20,6 @@ import {
 import {
   getClient as getGeminiClient,
   MissingApiKeyError as MissingGeminiApiKeyError,
-  publicErrorMessage as publicGeminiErrorMessage,
 } from './gemini'
 
 export type ProviderType = 'groq' | 'nvidia' | 'gemini'
@@ -70,21 +70,7 @@ export type StreamOptions = {
   provider?: ProviderType
 }
 
-export type JsonOptions = {
-  systemInstruction: string
-  prompt: string
-  schema?: Schema
-  temperature?: number
-  maxOutputTokens?: number
-  abortSignal?: AbortSignal
-  model?: string
-  /** Optional BYOK key; triggers BYOK mode for Gemini when present. */
-  apiKey?: string | null
-  /** Agent stage to automatically resolve provider in default mode. */
-  role?: AgentStage
-  /** Explicit provider override if role is not supplied. */
-  provider?: ProviderType
-}
+export type JsonOptions = StreamOptions & { schema?: Schema }
 
 type AnyError = { status?: number; statusCode?: number; name?: string; message?: string }
 
@@ -106,8 +92,18 @@ function isRetryable(err: unknown): boolean {
   return status === 429 || status === 500 || status === 502 || status === 503 || status === 504
 }
 
-function delay(ms: number) {
-  return new Promise<void>((resolve) => setTimeout(resolve, ms))
+function delay(ms: number, signal: AbortSignal) {
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', cancel)
+      resolve()
+    }, ms)
+    function cancel() {
+      clearTimeout(timer)
+      reject(signal.reason)
+    }
+    signal.addEventListener('abort', cancel, { once: true })
+  })
 }
 
 export function redactKeys(text: string): string {
@@ -121,11 +117,8 @@ export function redactKeys(text: string): string {
 const DEBUG = process.env.NODE_ENV !== 'production'
 function logFailure(provider: string, context: string, err: unknown) {
   if (!DEBUG) return
-  const e = err as AnyError
-  const raw = String(e?.message ?? err)
-  console.warn(
-    `[tribunal] ${provider}:${context} status=${statusOf(err) ?? 'n/a'} ${redactKeys(raw).slice(0, 300)}`,
-  )
+  // Provider messages may echo prompt text or credentials.
+  console.warn(`[tribunal] ${provider}:${context} status=${statusOf(err) ?? 'n/a'}`)
 }
 
 /** User-friendly public error messages (never exposing keys or raw auth data). */
@@ -133,6 +126,7 @@ export function publicErrorMessage(err: unknown): string {
   if (err instanceof MissingProviderApiKeyError || err instanceof MissingGeminiApiKeyError) {
     return err.message
   }
+  if (err instanceof Error && err.name === 'TimeoutError') return 'Provider timed out. Please retry.'
   if (isAbort(err)) return 'Request cancelled.'
   const status = statusOf(err)
   if (status === 401 || status === 403) return 'Provider rejected the API key (unauthorized).'
@@ -140,50 +134,32 @@ export function publicErrorMessage(err: unknown): string {
   if (status === 429) return 'Provider is rate limiting requests. Please try again shortly.'
   if (status && status >= 500) return 'Provider service is temporarily unavailable.'
   if (status && status >= 400) return 'Provider could not process the request.'
-  return publicGeminiErrorMessage(err)
+  return 'Provider response was interrupted or invalid. Please retry.'
 }
 
-/** Resolves the target provider, API key, and model name based on BYOK state or role. */
-export function resolveTarget(opts: { apiKey?: string | null; role?: AgentStage; provider?: ProviderType; model?: string }): {
-  provider: ProviderType
-  apiKey: string
-  model: string
-} {
+type Target = { provider: ProviderType; apiKey: string; model: string }
+type Routing = Pick<StreamOptions, 'apiKey' | 'role' | 'provider' | 'model'>
+
+function resolveTargets(opts: Routing): Target[] {
   const byok = opts.apiKey?.trim()
-  if (byok) {
-    // BYOK Mode: User Gemini key overrides all agents
-    return {
-      provider: 'gemini',
-      apiKey: byok,
-      model: opts.model || GEMINI_MODEL,
-    }
+  if (byok) return [{ provider: 'gemini', apiKey: byok, model: opts.model || GEMINI_MODEL }]
+
+  const preferred = opts.provider ?? (opts.role ? ROLE_PROVIDER_MAP[opts.role] : 'groq')
+  const keys = { groq: getGroqApiKey(), nvidia: getNvidiaApiKey(), gemini: getGeminiApiKey() }
+  const models = { groq: GROQ_MODEL, nvidia: NVIDIA_MODEL, gemini: GEMINI_MODEL }
+  const targets: Target[] = []
+  for (const provider of new Set<ProviderType>([preferred, 'groq', 'nvidia', 'gemini'])) {
+    const apiKey = keys[provider]
+    if (!apiKey) continue
+    const model = provider === preferred && opts.model ? opts.model : models[provider]
+    targets.push({ provider, apiKey, model })
   }
+  if (!targets.length) throw new MissingProviderApiKeyError('API Provider', 'GROQ_API_KEY / NVIDIA_API_KEY / GEMINI_API_KEY')
+  return targets
+}
 
-  const preferredProvider = opts.provider || (opts.role ? ROLE_PROVIDER_MAP[opts.role] : 'groq')
-
-  // Check if preferred provider is available
-  if (preferredProvider === 'groq') {
-    const key = getGroqApiKey()
-    if (key) return { provider: 'groq', apiKey: key, model: opts.model || GROQ_MODEL }
-  } else if (preferredProvider === 'nvidia') {
-    const key = getNvidiaApiKey()
-    if (key) return { provider: 'nvidia', apiKey: key, model: opts.model || NVIDIA_MODEL }
-  } else if (preferredProvider === 'gemini') {
-    const key = getGeminiApiKey()
-    if (key && !key.startsWith('AQ.')) return { provider: 'gemini', apiKey: key, model: opts.model || GEMINI_MODEL }
-  }
-
-  // Fallback to any available configured provider
-  const groqKey = getGroqApiKey()
-  if (groqKey) return { provider: 'groq', apiKey: groqKey, model: opts.model || GROQ_MODEL }
-
-  const nvidiaKey = getNvidiaApiKey()
-  if (nvidiaKey) return { provider: 'nvidia', apiKey: nvidiaKey, model: opts.model || NVIDIA_MODEL }
-
-  const geminiKey = getGeminiApiKey()
-  if (geminiKey && !geminiKey.startsWith('AQ.')) return { provider: 'gemini', apiKey: geminiKey, model: opts.model || GEMINI_MODEL }
-
-  throw new MissingProviderApiKeyError('API Provider', 'GROQ_API_KEY / NVIDIA_API_KEY / GEMINI_API_KEY')
+export function resolveTarget(opts: Routing): Target {
+  return resolveTargets(opts)[0]
 }
 
 const OPENAI_ENDPOINTS: Record<'groq' | 'nvidia', string> = {
@@ -191,159 +167,146 @@ const OPENAI_ENDPOINTS: Record<'groq' | 'nvidia', string> = {
   nvidia: 'https://integrate.api.nvidia.com/v1',
 }
 
-/** Universal streaming function across Gemini, Groq, and NVIDIA NIM. */
-export async function* streamText(opts: StreamOptions): AsyncGenerator<string, void, unknown> {
-  const target = resolveTarget(opts)
+// Some clients stop observing the fetch signal once headers arrive. Bound every
+// pending iterator read as well, even when the underlying transport hangs.
+function abortable<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const cancel = () => reject(signal.reason)
+    signal.addEventListener('abort', cancel, { once: true })
+    pending.then(resolve, reject).finally(() => signal.removeEventListener('abort', cancel))
+    if (signal.aborted) cancel()
+  })
+}
 
-  if (target.provider === 'gemini') {
-    const client = getGeminiClient(target.apiKey)
-    let attempt = 0
-    let emitted = false
-
-    for (;;) {
+/** One budget per logical call. JSON yields just once, after parsing succeeds. */
+async function* withRetries<T>(
+  opts: StreamOptions,
+  request: (target: Target, signal: AbortSignal) => AsyncGenerator<T>,
+): AsyncGenerator<T> {
+  const [primary, alternative] = resolveTargets(opts)
+  const deadline = new AbortController()
+  const signal = opts.abortSignal ? AbortSignal.any([opts.abortSignal, deadline.signal]) : deadline.signal
+  const timer = setTimeout(() => deadline.abort(new DOMException('Provider timed out.', 'TimeoutError')), PROVIDER_DEADLINE_MS)
+  let target = primary
+  let emitted = false
+  try {
+    for (let attempt = 1; attempt <= MAX_PROVIDER_REQUESTS; attempt++) {
+      signal.throwIfAborted()
+      const response = request(target, signal)
       try {
-        const stream = await client.models.generateContentStream({
-          model: target.model,
-          contents: opts.prompt,
-          config: {
-            systemInstruction: opts.systemInstruction,
-            temperature: opts.temperature ?? AGENT_TEMPERATURE,
-            maxOutputTokens: opts.maxOutputTokens ?? AGENT_MAX_OUTPUT_TOKENS,
-            abortSignal: opts.abortSignal,
-          },
-        })
+        for (;;) {
+          const chunk = await abortable(response.next(), signal)
+          signal.throwIfAborted()
+          if (chunk.done) return
+          emitted = true
+          yield chunk.value
+          signal.throwIfAborted()
+        }
+      } catch (err) {
+        signal.throwIfAborted()
+        logFailure(target.provider, `attempt-${attempt}`, err)
+        if (emitted || !isRetryable(err) || attempt === MAX_PROVIDER_REQUESTS) throw err
+        if (attempt === MAX_PROVIDER_REQUESTS - 1 && alternative) target = alternative
+        await delay(RETRY_BASE_DELAY_MS * 2 ** (attempt - 1), signal)
+      } finally {
+        void response.return(undefined).catch(() => {})
+      }
+    }
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
-        for await (const chunk of stream) {
-          if (opts.abortSignal?.aborted) return
-          const text = chunk.text
+async function chat(target: Target, opts: StreamOptions, signal: AbortSignal, stream: boolean) {
+  if (target.provider === 'gemini') throw new Error('Expected a chat provider.')
+  const system = stream ? opts.systemInstruction :
+    `${opts.systemInstruction}\n\nIMPORTANT: Respond strictly with raw valid JSON matching the requested structure. Do not wrap in markdown or add explanations.`
+  const res = await fetch(`${OPENAI_ENDPOINTS[target.provider]}/chat/completions`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${target.apiKey}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      model: target.model,
+      messages: [{ role: 'system', content: system }, { role: 'user', content: opts.prompt }],
+      temperature: opts.temperature ?? (stream ? AGENT_TEMPERATURE : TRIAGE_TEMPERATURE),
+      max_tokens: opts.maxOutputTokens ?? (stream ? AGENT_MAX_OUTPUT_TOKENS : TRIAGE_MAX_OUTPUT_TOKENS),
+      stream,
+      ...(!stream && target.provider === 'groq' ? { response_format: { type: 'json_object' } } : {}),
+    }),
+    signal,
+  })
+  if (!res.ok) {
+    void res.body?.cancel().catch(() => {})
+    throw new ProviderHttpError(res.status, `HTTP ${res.status}`)
+  }
+  return res
+}
+
+export function streamText(opts: StreamOptions): AsyncGenerator<string> {
+  return withRetries(opts, async function* (target, signal) {
+    let received = false
+    if (target.provider === 'gemini') {
+      const stream = await getGeminiClient(target.apiKey).models.generateContentStream({
+        model: target.model,
+        contents: opts.prompt,
+        config: {
+          systemInstruction: opts.systemInstruction,
+          temperature: opts.temperature ?? AGENT_TEMPERATURE,
+          maxOutputTokens: opts.maxOutputTokens ?? AGENT_MAX_OUTPUT_TOKENS,
+          abortSignal: signal,
+        },
+      })
+      let finished = false
+      for await (const chunk of stream) {
+        const text = chunk.text
+        if (text) {
+          received = true
+          yield text
+        }
+        if (chunk.candidates?.[0]?.finishReason === 'STOP') finished = true
+      }
+      if (received && finished) return
+      throw new Error('Incomplete Gemini response.')
+    }
+
+    const res = await chat(target, opts, signal, true)
+    if (!res.body) throw new Error('Empty provider response.')
+    const reader = res.body.getReader()
+    const decoder = new TextDecoder()
+    let buffer = ''
+    const cancel = () => { void reader.cancel().catch(() => {}) }
+    signal.addEventListener('abort', cancel, { once: true })
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        buffer += decoder.decode(value, { stream: !done })
+        const lines = buffer.split('\n')
+        buffer = done ? '' : lines.pop()!
+        for (const line of lines) {
+          if (!line.startsWith('data:')) continue
+          const data = line.slice(5).trim()
+          if (data === '[DONE]') {
+            if (!received) throw new Error('Empty provider stream.')
+            return
+          }
+          const event = JSON.parse(data)
+          const choice = event.choices?.[0]
+          if (event.error || (choice?.finish_reason && choice.finish_reason !== 'stop')) {
+            throw new Error('Provider stopped early.')
+          }
+          const text = choice?.delta?.content
           if (text) {
-            emitted = true
+            received = true
             yield text
           }
         }
-        return
-      } catch (err) {
-        if (isAbort(err) || opts.abortSignal?.aborted) return
-        logFailure('gemini', `stream-attempt-${attempt}`, err)
-        if (emitted || !isRetryable(err) || attempt >= MAX_RETRIES) throw err
-        await delay(RETRY_BASE_DELAY_MS * 2 ** attempt)
-        attempt++
+        if (done) throw new Error('Incomplete provider stream.')
       }
+    } finally {
+      signal.removeEventListener('abort', cancel)
+      cancel()
+      reader.releaseLock()
     }
-  }
-
-  // Groq & NVIDIA NIM (OpenAI Chat Completions API)
-  const baseUrl = OPENAI_ENDPOINTS[target.provider]
-  const endpoint = `${baseUrl}/chat/completions`
-
-  let attempt = 0
-  let emitted = false
-
-  for (;;) {
-    try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${target.apiKey}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          model: target.model,
-          messages: [
-            { role: 'system', content: opts.systemInstruction },
-            { role: 'user', content: opts.prompt },
-          ],
-          temperature: opts.temperature ?? AGENT_TEMPERATURE,
-          max_tokens: opts.maxOutputTokens ?? AGENT_MAX_OUTPUT_TOKENS,
-          stream: true,
-        }),
-        signal: opts.abortSignal,
-      })
-
-      if (!res.ok) {
-        const errText = await res.text().catch(() => '')
-        let msg = `HTTP ${res.status}`
-        try {
-          const parsed = JSON.parse(errText)
-          if (parsed?.error?.message) msg = parsed.error.message
-        } catch {}
-        throw new ProviderHttpError(res.status, msg)
-      }
-
-      if (!res.body) throw new Error(`${target.provider} returned an empty response body.`)
-
-      const reader = res.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
-
-      try {
-        for (;;) {
-          const { value, done } = await reader.read()
-          if (done) break
-          if (opts.abortSignal?.aborted) return
-
-          buffer += decoder.decode(value, { stream: true })
-          const lines = buffer.split('\n')
-          buffer = lines.pop() ?? ''
-
-          for (const line of lines) {
-            const trimmed = line.trim()
-            if (!trimmed || trimmed.startsWith(':')) continue
-            if (trimmed === 'data: [DONE]') return
-
-            if (trimmed.startsWith('data: ')) {
-              const dataJson = trimmed.slice(6).trim()
-              if (dataJson === '[DONE]') return
-              try {
-                const parsed = JSON.parse(dataJson)
-                const text = parsed.choices?.[0]?.delta?.content
-                if (text) {
-                  emitted = true
-                  yield text
-                }
-              } catch {}
-            }
-          }
-        }
-
-        if (buffer.trim().startsWith('data: ')) {
-          const dataJson = buffer.trim().slice(6).trim()
-          if (dataJson && dataJson !== '[DONE]') {
-            try {
-              const parsed = JSON.parse(dataJson)
-              const text = parsed.choices?.[0]?.delta?.content
-              if (text) {
-                emitted = true
-                yield text
-              }
-            } catch {}
-          }
-        }
-        return
-      } finally {
-        reader.releaseLock()
-      }
-    } catch (err) {
-      if (isAbort(err) || opts.abortSignal?.aborted) return
-      logFailure(target.provider, `stream-attempt-${attempt}`, err)
-      if (emitted || !isRetryable(err) || attempt >= MAX_RETRIES) {
-        // Automatically fall back to secondary server provider on rate limits before text emission
-        if (!opts.apiKey && statusOf(err) === 429 && !emitted && (target.provider === 'groq' || target.provider === 'nvidia')) {
-          const fallbackProvider: ProviderType = target.provider === 'nvidia' ? 'groq' : 'nvidia'
-          logFailure(target.provider, `rate-limit 429 fallback -> ${fallbackProvider}`, err)
-          try {
-            for await (const chunk of streamText({ ...opts, provider: fallbackProvider })) {
-              yield chunk
-            }
-            return
-          } catch {}
-        }
-        throw err
-      }
-      await delay(RETRY_BASE_DELAY_MS * 2 ** attempt)
-      attempt++
-    }
-  }
+  })
 }
 
 function cleanJsonResponse(text: string): string {
@@ -354,111 +317,33 @@ function cleanJsonResponse(text: string): string {
   return trimmed
 }
 
-/** Universal structured JSON generation function across Gemini, Groq, and NVIDIA NIM. */
 export async function generateJson<T = unknown>(opts: JsonOptions): Promise<T> {
-  const target = resolveTarget(opts)
-
-  if (target.provider === 'gemini') {
-    const client = getGeminiClient(target.apiKey)
-    let lastErr: unknown
-
-    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-      if (attempt > 0) await delay(RETRY_BASE_DELAY_MS * 2 ** (attempt - 1))
-      try {
-        const response = await client.models.generateContent({
-          model: target.model,
-          contents: opts.prompt,
-          config: {
-            systemInstruction: opts.systemInstruction,
-            temperature: opts.temperature ?? JUDGE_TEMPERATURE,
-            maxOutputTokens: opts.maxOutputTokens ?? JUDGE_MAX_OUTPUT_TOKENS,
-            responseMimeType: 'application/json',
-            ...(opts.schema ? { responseSchema: opts.schema } : {}),
-            abortSignal: opts.abortSignal,
-          },
-        })
-        const text = response.text
-        if (!text) throw new Error('Empty response from Gemini.')
-        return JSON.parse(cleanJsonResponse(text)) as T
-      } catch (err) {
-        if (isAbort(err) || opts.abortSignal?.aborted) throw err
-        logFailure('gemini', `json-attempt-${attempt}`, err)
-        lastErr = err
-        if (!isRetryable(err)) throw err
-      }
-    }
-    throw lastErr instanceof Error ? lastErr : new Error('Gemini request failed.')
-  }
-
-  // Groq & NVIDIA NIM
-  const baseUrl = OPENAI_ENDPOINTS[target.provider]
-  const endpoint = `${baseUrl}/chat/completions`
-  const jsonSystem = `${opts.systemInstruction}\n\nIMPORTANT: Respond strictly with raw valid JSON matching the requested structure. Do not wrap in markdown or add explanations.`
-
-  let lastErr: unknown
-
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-    if (attempt > 0) await delay(RETRY_BASE_DELAY_MS * 2 ** (attempt - 1))
-    try {
-      const bodyPayload: Record<string, unknown> = {
+  const result = withRetries(opts, async function* (target, signal) {
+    let text: string | undefined
+    if (target.provider === 'gemini') {
+      const response = await getGeminiClient(target.apiKey).models.generateContent({
         model: target.model,
-        messages: [
-          { role: 'system', content: jsonSystem },
-          { role: 'user', content: opts.prompt },
-        ],
-        temperature: opts.temperature ?? TRIAGE_TEMPERATURE,
-        max_tokens: opts.maxOutputTokens ?? TRIAGE_MAX_OUTPUT_TOKENS,
-      }
-
-      if (target.provider === 'groq') {
-        bodyPayload.response_format = { type: 'json_object' }
-      }
-
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${target.apiKey}`,
-          'Content-Type': 'application/json',
+        contents: opts.prompt,
+        config: {
+          systemInstruction: opts.systemInstruction,
+          temperature: opts.temperature ?? JUDGE_TEMPERATURE,
+          maxOutputTokens: opts.maxOutputTokens ?? JUDGE_MAX_OUTPUT_TOKENS,
+          responseMimeType: 'application/json',
+          responseSchema: opts.schema,
+          abortSignal: signal,
         },
-        body: JSON.stringify(bodyPayload),
-        signal: opts.abortSignal,
       })
-
-      if (!res.ok) {
-        const errText = await res.text().catch(() => '')
-        let msg = `HTTP ${res.status}`
-        try {
-          const parsed = JSON.parse(errText)
-          if (parsed?.error?.message) msg = parsed.error.message
-        } catch {}
-        throw new ProviderHttpError(res.status, msg)
-      }
-
+      text = response.text
+    } else {
+      const res = await chat(target, opts, signal, false)
       const data = await res.json()
-      const rawText = data?.choices?.[0]?.message?.content
-      if (!rawText) throw new Error(`Empty JSON response from ${target.provider}.`)
-
-      const cleaned = cleanJsonResponse(rawText)
-      return JSON.parse(cleaned) as T
-    } catch (err) {
-      if (isAbort(err) || opts.abortSignal?.aborted) throw err
-      logFailure(target.provider, `json-attempt-${attempt}`, err)
-      if (!isRetryable(err) || attempt >= MAX_RETRIES) {
-        // Automatically fall back to secondary server provider on rate limits in Default Mode
-        if (!opts.apiKey && statusOf(err) === 429 && (target.provider === 'groq' || target.provider === 'nvidia')) {
-          const fallbackProvider: ProviderType = target.provider === 'nvidia' ? 'groq' : 'nvidia'
-          logFailure(target.provider, `rate-limit 429 fallback -> ${fallbackProvider}`, err)
-          try {
-            return await generateJson<T>({ ...opts, provider: fallbackProvider })
-          } catch {}
-        }
-        throw err
-      }
-      lastErr = err
+      text = data?.choices?.[0]?.message?.content
     }
-  }
-
-  throw lastErr instanceof Error ? lastErr : new Error(`${target.provider} request failed.`)
+    if (!text) throw new Error('Empty JSON response.')
+    yield JSON.parse(cleanJsonResponse(text)) as T
+  })
+  for await (const value of result) return value
+  throw new Error('No JSON response.')
 }
 
 export { Type }

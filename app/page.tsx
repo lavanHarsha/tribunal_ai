@@ -10,14 +10,13 @@ import {
 
 import type { DebateEvent, JudgeVerdict, Role, SavedDebate } from '@/lib/ai/types'
 import { ROLES } from '@/lib/ai/types'
-import { retryAgent, startDebate, type PeerContext } from '@/lib/debate-client'
+import { applyEvent, beginRetry, createDebate, openDebate, settle, type DebateState, type Status } from '@/lib/debate-state'
+import { retryAgent, startDebate } from '@/lib/debate-client'
 import { clearHistory, loadHistory, saveDebate } from '@/lib/history'
 import { activeByokKey, loadByok, maskKey, saveByok, type ByokState } from '@/lib/byok'
 import { loadSidebarCollapsed, loadTheme, saveSidebarCollapsed, saveTheme } from '@/lib/prefs'
 
 type Agent = { role: Role; name: string; title: string; icon: typeof Scale; accent: string; blurb: string }
-type Status = 'idle' | 'analyzing' | 'generating' | 'complete' | 'error'
-type JudgeStatus = 'idle' | 'running' | 'complete' | 'error'
 type Phase = 'triaging' | 'debate' | 'chat'
 type ChatReply = { message: string; suggestions: string[] }
 
@@ -28,10 +27,6 @@ const agents: Agent[] = [
 ]
 
 const prompts = ['Should cities prioritize rewilding over new housing?', 'Is remote work actually better for society?', 'Do school uniforms improve student outcomes?', 'Should AI-generated art be copyrightable?']
-
-const EMPTY_CONTENTS: Record<Role, string> = { advocate: '', critic: '', auditor: '' }
-const EMPTY_ERRORS: Record<Role, string> = { advocate: '', critic: '', auditor: '' }
-const IDLE_STATUSES: Record<Role, Status> = { advocate: 'idle', critic: 'idle', auditor: 'idle' }
 
 function makeId(): string {
   if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) return crypto.randomUUID()
@@ -132,13 +127,38 @@ function Sidebar({ open, onClose, dark, setDark, onNew, history, onSelect, onCle
 
 function StatusPill({ status }: { status: Status }) { const label = status === 'idle' ? 'READY' : status === 'analyzing' ? 'ANALYZING' : status === 'generating' ? 'GENERATING' : status === 'complete' ? 'COMPLETE' : 'ERROR'; return <span className={`status status-${status}`}><i />{label}</span> }
 
-function AgentCard({ agent, status, content, errorMessage, onFocus, onRetry }: { agent: Agent; status: Status; content: string; errorMessage?: string; onFocus: () => void; onRetry: () => void }) {
+function AgentBody({ agent, status, content, errorMessage, disabled, onRetry }: {
+  agent: Agent; status: Status; content: string; errorMessage?: string; disabled: boolean; onRetry: () => void
+}) {
+  if (status === 'analyzing') return <div className="analyzing"><span /><span /><span /><p>{agent.blurb}</p></div>
+  return <>
+    {status === 'error' && (
+      <div className="error-state">
+        <p role="status">{content && 'Incomplete response. '}{errorMessage || 'Analysis interrupted.'}</p>
+        <button className="retry" disabled={disabled} aria-label={`Retry ${agent.name} analysis`}
+          onClick={e => { e.stopPropagation(); onRetry() }}>
+          <RefreshCw size={14} /> Retry analysis
+        </button>
+      </div>
+    )}
+    {content && <Markdown text={content} />}
+  </>
+}
+
+function AgentCard({ onFocus, ...body }: Parameters<typeof AgentBody>[0] & { onFocus: () => void }) {
+  const { agent, status } = body
   const Icon = agent.icon
-  return <motion.article className={`agent-card ${agent.accent} ${status === 'error' ? 'has-error' : ''}`} tabIndex={0} onClick={onFocus} onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') onFocus() }}>
+  return <motion.article className={`agent-card ${agent.accent} ${status === 'error' ? 'has-error' : ''}`} tabIndex={0} onClick={onFocus}
+    onKeyDown={e => {
+      if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+        e.preventDefault()
+        onFocus()
+      }
+    }}>
     <div className="agent-head"><div className="agent-identity"><div className="role-icon"><Icon size={18} /></div><div><h3>{agent.name}</h3><p>{agent.title}</p></div></div><StatusPill status={status} /></div>
-    <div className="card-body">{status === 'error' ? <div className="error-state"><p>{errorMessage || "Couldn't complete this analysis."}</p><button className="retry" onClick={e => { e.stopPropagation(); onRetry() }}><RefreshCw size={14} /> Retry analysis</button></div> : status === 'analyzing' ? <div className="analyzing"><span /><span /><span /><p>{agent.blurb}</p></div> : <Markdown text={content} />}</div>
+    <div className="card-body"><AgentBody {...body} /></div>
     {status === 'generating' && <span className="cursor" aria-label="Generating" />}
-    <div className="card-foot"><span>{status === 'complete' ? 'Analysis complete' : status === 'error' ? 'Partial response saved' : status === 'idle' ? 'Click to focus' : 'Generating…'}</span><ChevronRight size={15} /></div>
+    <div className="card-foot"><span>{status === 'complete' ? 'Analysis complete' : status === 'error' ? 'Analysis incomplete' : status === 'idle' ? 'Click to focus' : 'Generating…'}</span><ChevronRight size={15} /></div>
   </motion.article>
 }
 
@@ -214,15 +234,11 @@ export default function Page() {
   const [submitted, setSubmitted] = useState(false)
   const [phase, setPhase] = useState<Phase>('triaging')
   const [chat, setChat] = useState<ChatReply | null>(null)
-  const [refinedProp, setRefinedProp] = useState('')
   const [focused, setFocused] = useState<Role | null>(null)
   const [active, setActive] = useState<Role>('advocate')
-  const [statuses, setStatuses] = useState<Record<Role, Status>>({ ...IDLE_STATUSES })
-  const [contents, setContents] = useState<Record<Role, string>>({ ...EMPTY_CONTENTS })
-  const [agentErrors, setAgentErrors] = useState<Record<Role, string>>({ ...EMPTY_ERRORS })
-  const [verdict, setVerdict] = useState<JudgeVerdict | null>(null)
-  const [judgeStatus, setJudgeStatus] = useState<JudgeStatus>('idle')
-  const [judgeError, setJudgeError] = useState<string | null>(null)
+  const [debate, setDebate] = useState(() => createDebate('', ''))
+  const { record, statuses, judging } = debate
+  const { contents, errors: agentErrors, verdict, judgeError, refined: refinedProp } = record
   const [globalError, setGlobalError] = useState<string | null>(null)
   const [running, setRunning] = useState(false)
   const [history, setHistory] = useState<SavedDebate[]>([])
@@ -230,9 +246,6 @@ export default function Page() {
 
   const inputRef = useRef<HTMLTextAreaElement>(null)
   const abortRef = useRef<AbortController | null>(null)
-  const propositionRef = useRef<string>('')
-  const liveRef = useRef<{ id: string; proposition: string; contents: Record<Role, string>; errors: Partial<Record<Role, string>>; verdict: JudgeVerdict | null } | null>(null)
-
   // The key we actually send: only when BYOK is on and a key exists.
   const byokKey = activeByokKey(byok)
 
@@ -260,152 +273,83 @@ export default function Page() {
   const applyTheme = (v: boolean) => { setDark(v); saveTheme(v) }
   const toggleSidebar = () => setCollapsed(c => { const n = !c; saveSidebarCollapsed(n); return n })
 
-  /** Persists the in-flight debate to history once it settles. */
-  const persist = () => {
-    const live = liveRef.current
-    if (!live) return
-    const hasAny = ROLES.some(r => (live.contents[r] ?? '').trim()) || live.verdict
-    if (!hasAny) return
-    const saved: SavedDebate = {
-      id: live.id,
-      proposition: live.proposition,
-      createdAt: Date.now(),
-      contents: { advocate: live.contents.advocate ?? '', critic: live.contents.critic ?? '', auditor: live.contents.auditor ?? '' },
-      errors: { ...live.errors },
-      verdict: live.verdict,
-    }
-    setHistory(saveDebate(saved))
-  }
+  const canRetry = (role: Role) => !running && (role !== 'auditor' ||
+    (statuses.advocate === 'complete' && statuses.critic === 'complete'))
 
-  /** Translates generic stream events into UI state — no Gemini details leak in. */
-  const handleEvent = (event: DebateEvent) => {
-    const live = liveRef.current
-    switch (event.type) {
-      case 'triage_start':
-        setPhase('triaging')
-        break
-      case 'proposition_ready':
-        propositionRef.current = event.refined || propositionRef.current
-        setRefinedProp(event.refined || '')
+  const run = async (initial: DebateState, role?: Role) => {
+    if (role && (abortRef.current || !canRetry(role))) return
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+    let current = initial
+    let inDebate = !!role
+    let replied = false
+    let error: string | undefined
+    setRunning(true)
+    setGlobalError(null)
+    setDebate(current)
+    if (role) {
+      // Invalidate storage before awaiting the network, including failed or abandoned retries.
+      setHistory(saveDebate(settle(current).record))
+    } else {
+      setQuery(initial.record.proposition)
+      setSubmitted(true)
+      setFocused(null)
+      setChat(null)
+      setPhase('triaging')
+    }
+
+    const handleEvent = (event: DebateEvent) => {
+      if (abortRef.current !== controller || controller.signal.aborted) return
+      if (event.type === 'error') throw new Error(event.message)
+      if (event.type === 'proposition_ready') {
+        inDebate = true
         setPhase('debate')
-        setStatuses({ advocate: 'analyzing', critic: 'analyzing', auditor: 'analyzing' })
-        break
-      case 'chat_reply':
+      } else if (event.type === 'chat_reply') {
+        replied = true
         setChat({ message: event.message, suggestions: event.suggestions ?? [] })
         setPhase('chat')
-        break
-      case 'agent_start':
-        setStatuses(s => ({ ...s, [event.agent]: 'analyzing' }))
-        setContents(c => ({ ...c, [event.agent]: '' }))
-        setAgentErrors(e => ({ ...e, [event.agent]: '' }))
-        if (live) { live.contents[event.agent] = ''; delete live.errors[event.agent] }
-        break
-      case 'agent_chunk':
-        setStatuses(s => (s[event.agent] === 'generating' ? s : { ...s, [event.agent]: 'generating' }))
-        setContents(c => ({ ...c, [event.agent]: (c[event.agent] ?? '') + event.text }))
-        if (live) live.contents[event.agent] = (live.contents[event.agent] ?? '') + event.text
-        break
-      case 'agent_complete':
-        setStatuses(s => ({ ...s, [event.agent]: 'complete' }))
-        break
-      case 'agent_error':
-        setStatuses(s => ({ ...s, [event.agent]: 'error' }))
-        setAgentErrors(e => ({ ...e, [event.agent]: event.message }))
-        if (live) live.errors[event.agent] = event.message
-        break
-      case 'judge_start':
-        setJudgeStatus('running')
-        break
-      case 'judge_complete':
-        setVerdict(event.verdict)
-        setJudgeStatus('complete')
-        if (live) live.verdict = event.verdict
-        break
-      case 'judge_error':
-        setJudgeError(event.message)
-        setJudgeStatus('error')
-        break
-      case 'error':
-        setGlobalError(event.message)
-        break
-      case 'done':
-        break
+      }
+      current = applyEvent(current, event)
+      setDebate(current)
     }
-  }
-
-  const markIncompleteAsError = (message: string) => {
-    setStatuses(s => { const n = { ...s }; ROLES.forEach(r => { if (n[r] === 'idle' || n[r] === 'analyzing' || n[r] === 'generating') n[r] = 'error' }); return n })
-    const live = liveRef.current
-    if (live) ROLES.forEach(r => { if (!(live.contents[r] ?? '').trim() && !live.errors[r]) live.errors[r] = message })
-  }
-
-  const runDebate = async (proposition: string) => {
-    abortRef.current?.abort()
-    const controller = new AbortController()
-    abortRef.current = controller
-    propositionRef.current = proposition
-    liveRef.current = { id: makeId(), proposition, contents: { ...EMPTY_CONTENTS }, errors: {}, verdict: null }
-
-    setRunning(true); setGlobalError(null); setVerdict(null); setJudgeError(null); setJudgeStatus('idle')
-    setAgentErrors({ ...EMPTY_ERRORS }); setContents({ ...EMPTY_CONTENTS }); setStatuses({ ...IDLE_STATUSES })
-    setChat(null); setRefinedProp(''); setPhase('triaging')
 
     try {
-      await startDebate(proposition, handleEvent, controller.signal, byokKey)
+      const { proposition, refined, contents } = initial.record
+      if (role) {
+        const context = role === 'auditor' ? { advocate: contents.advocate, critic: contents.critic } : undefined
+        await retryAgent(refined || proposition, role, handleEvent, controller.signal, byokKey, context)
+      } else {
+        await startDebate(proposition, handleEvent, controller.signal, byokKey)
+        if (!inDebate && !replied) throw new Error('The debate ended before intake finished. Please retry.')
+      }
     } catch (err) {
-      if ((err as Error)?.name !== 'AbortError') {
-        const message = (err as Error)?.message || 'Could not start the debate.'
-        setGlobalError(message)
-        // If we never made it past intake, surface the problem as a chat-style message.
-        setPhase(p => (p === 'triaging' ? 'chat' : p))
-        setChat(c => c ?? { message, suggestions: prompts.slice(0, 3) })
-        markIncompleteAsError(message)
+      if (abortRef.current !== controller) return
+      error = controller.signal.aborted ? 'Request cancelled.' :
+        err instanceof Error ? err.message : 'The debate was interrupted.'
+      if (!inDebate) {
+        setPhase('chat')
+        setChat({ message: error, suggestions: prompts.slice(0, 3) })
+      } else {
+        setGlobalError(error)
       }
     } finally {
-      if (abortRef.current === controller) { setRunning(false); persist() }
+      if (abortRef.current === controller) {
+        abortRef.current = null
+        setRunning(false)
+        if (inDebate) {
+          const final = settle(current, error)
+          setDebate(final)
+          setHistory(saveDebate(final.record))
+        }
+      }
     }
   }
 
-  const retry = async (role: Role) => {
-    const proposition = propositionRef.current
-    if (!proposition || running) return
-    abortRef.current?.abort()
-    const controller = new AbortController()
-    abortRef.current = controller
-    if (!liveRef.current) liveRef.current = { id: makeId(), proposition, contents: { ...contents }, errors: {}, verdict }
-
-    setStatuses(s => ({ ...s, [role]: 'analyzing' }))
-    setContents(c => ({ ...c, [role]: '' }))
-    setAgentErrors(e => ({ ...e, [role]: '' }))
-
-    // The Auditor cross-checks both sides, so pass the current arguments back.
-    const context: PeerContext | undefined = role === 'auditor'
-      ? { advocate: contents.advocate, critic: contents.critic }
-      : undefined
-
-    try {
-      await retryAgent(proposition, role, handleEvent, controller.signal, byokKey, context)
-    } catch (err) {
-      if ((err as Error)?.name !== 'AbortError') {
-        const message = (err as Error)?.message || 'Retry failed.'
-        setStatuses(s => ({ ...s, [role]: 'error' }))
-        setAgentErrors(e => ({ ...e, [role]: message }))
-        if (liveRef.current) liveRef.current.errors[role] = message
-      }
-    } finally {
-      if (abortRef.current === controller) persist()
-    }
-  }
+  const retry = (role: Role) => run(beginRetry(debate, role), role)
 
   const startFromText = (text: string) => {
-    const effective = text.trim()
-    if (!effective) return
-    setQuery(effective)
-    setSubmitted(true)
-    setFocused(null)
-    setChat(null)
-    setPhase('triaging')
-    void runDebate(effective)
+    if (text.trim()) void run(createDebate(makeId(), text.trim()))
   }
 
   const submit = () => startFromText(query.trim() || prompts[promptIndex])
@@ -413,35 +357,22 @@ export default function Page() {
   const newDebate = () => {
     abortRef.current?.abort(); abortRef.current = null
     setRunning(false); setSubmitted(false); setFocused(null); setQuery(''); setGlobalError(null)
-    setStatuses({ ...IDLE_STATUSES }); setContents({ ...EMPTY_CONTENTS }); setAgentErrors({ ...EMPTY_ERRORS })
-    setVerdict(null); setJudgeStatus('idle'); setJudgeError(null); setChat(null); setRefinedProp(''); setPhase('triaging')
-    liveRef.current = null
+    setDebate(createDebate('', '')); setChat(null); setPhase('triaging')
     setDrawer(false)
     setTimeout(() => { inputRef.current?.focus() }, 60)
   }
 
-  const openSaved = (debate: SavedDebate) => {
+  const openSaved = (record: SavedDebate) => {
     abortRef.current?.abort(); abortRef.current = null
-    propositionRef.current = debate.proposition
-    liveRef.current = null
     setRunning(false); setSubmitted(true); setFocused(null); setGlobalError(null)
-    setChat(null); setRefinedProp(''); setPhase('debate')
-    setQuery(debate.proposition)
-    setContents({ advocate: debate.contents.advocate ?? '', critic: debate.contents.critic ?? '', auditor: debate.contents.auditor ?? '' })
-    setAgentErrors({ advocate: debate.errors.advocate ?? '', critic: debate.errors.critic ?? '', auditor: debate.errors.auditor ?? '' })
-    setStatuses({
-      advocate: debate.errors.advocate || !(debate.contents.advocate ?? '').trim() ? 'error' : 'complete',
-      critic: debate.errors.critic || !(debate.contents.critic ?? '').trim() ? 'error' : 'complete',
-      auditor: debate.errors.auditor || !(debate.contents.auditor ?? '').trim() ? 'error' : 'complete',
-    })
-    setVerdict(debate.verdict)
-    setJudgeStatus(debate.verdict ? 'complete' : 'error')
-    setJudgeError(debate.verdict ? null : 'Verdict unavailable for this saved debate.')
+    setChat(null); setPhase('debate')
+    setQuery(record.proposition)
+    setDebate(openDebate(record))
     setDrawer(false)
   }
 
   const agentsDone = submitted && phase === 'debate' && ROLES.every(r => statuses[r] === 'complete' || statuses[r] === 'error')
-  const showVerdict = agentsDone && judgeStatus !== 'idle'
+  const showVerdict = agentsDone && (judging || !running || !!verdict)
   const focusedAgent = agents.find(a => a.role === (focused ?? active))!
   const FocusIcon = focusedAgent.icon
   const keyPoints = verdict?.keyPoints ?? []
@@ -457,6 +388,8 @@ export default function Page() {
           <div className="topbar-title">{submitted ? <><span className="eyebrow">{phase === 'chat' ? 'TRIBUNAL' : running ? 'DEBATE / LIVE' : 'DEBATE'}</span><strong>{query || prompts[promptIndex]}</strong></> : <span className="eyebrow">A CLEARER WAY TO THINK</span>}</div>
         </div>
         <div className="topbar-actions">
+          {running && <button className="icon-button" aria-label="Cancel request" title="Cancel request"
+            onClick={() => abortRef.current?.abort()}><X size={17} /></button>}
           {byokKey && <span className="byok-badge desktop-only"><KeyRound size={12} /> BYOK</span>}
           <button className="icon-button" onClick={() => applyTheme(!dark)} aria-label="Toggle theme">{dark ? <Sun size={17} /> : <Moon size={17} />}</button>
           <button className="icon-button" onClick={() => setSettingsOpen(true)} aria-label="Settings"><Settings size={17} /></button>
@@ -527,14 +460,14 @@ export default function Page() {
             {globalError && <div className="error-banner" role="alert"><span>{globalError}</span><button onClick={() => setGlobalError(null)} aria-label="Dismiss error"><X size={14} /></button></div>}
             <div className="agents-grid">
               {agents.map(agent => (
-                <AgentCard key={agent.role} agent={agent} status={statuses[agent.role]} content={contents[agent.role]} errorMessage={agentErrors[agent.role]} onFocus={() => { setFocused(agent.role); setActive(agent.role) }} onRetry={() => { void retry(agent.role) }} />
+                <AgentCard key={agent.role} agent={agent} status={statuses[agent.role]} disabled={!canRetry(agent.role)} content={contents[agent.role]} errorMessage={agentErrors[agent.role]} onFocus={() => { setFocused(agent.role); setActive(agent.role) }} onRetry={() => { void retry(agent.role) }} />
               ))}
             </div>
             <AnimatePresence>
               {showVerdict && (
                 <motion.section className="verdict" initial={{ opacity: 0, y: 18 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
                   <div className="verdict-label"><Gavel size={15} /> THE JUDGE&apos;S VERDICT{verdict && <span className={`winner-tag winner-${verdict.winner}`}>{winnerLabel(verdict.winner)}</span>}</div>
-                  {judgeStatus === 'running' && !verdict ? (
+                  {judging && !verdict ? (
                     <div className="verdict-pending"><div className="analyzing"><span /><span /><span /><p>The Judge is weighing all three arguments…</p></div></div>
                   ) : verdict ? (
                     <>
@@ -543,7 +476,13 @@ export default function Page() {
                         <div className="verdict-facts">
                           <div><span>KEY DISAGREEMENT</span><strong>{verdict.keyDisagreement || '—'}</strong></div>
                           <div><span>FACTUAL CONCERN</span><strong>{verdict.factualConcerns[0] || 'None flagged'}</strong></div>
-                          <div><span>CONFIDENCE</span><strong>{verdict.confidence}% <i className="confidence-bar" style={{ width: `${Math.max(6, verdict.confidence)}%` }} /></strong></div>
+                          <div>
+                            <span>JUDGE’S CONFIDENCE ESTIMATE</span>
+                            <strong>{verdict.confidence === null ? 'Unavailable' : <>
+                              {Math.round(verdict.confidence)}%
+                              <i className="confidence-bar" style={{ width: `${verdict.confidence}%` }} />
+                            </>}</strong>
+                          </div>
                         </div>
                       </div>
                       {keyPoints.length > 0 && (
@@ -561,7 +500,14 @@ export default function Page() {
                       )}
                     </>
                   ) : (
-                    <div className="verdict-error"><p>{judgeError || 'The Judge could not reach a verdict.'}</p><small>The three perspectives above are still available to read.</small></div>
+                    <div className="verdict-error" role="status">
+                      <p>{judgeError || 'Verdict unavailable for this debate.'}</p>
+                      <small>A full rerun generates new arguments, an audit and a verdict.</small>
+                      <button className="retry" disabled={running}
+                        onClick={() => { void run(createDebate(record.id, record.proposition)) }}>
+                        <RefreshCw size={14} /> Rerun full debate
+                      </button>
+                    </div>
                   )}
                 </motion.section>
               )}
@@ -569,7 +515,7 @@ export default function Page() {
             <div className="debate-footer">
               <div className="debate-footer-card">
                 <div className="debate-footer-text">
-                  <span className="debate-footer-eyebrow"><Sparkles size={12} /> CASE CONCLUDED</span>
+                  <span className="debate-footer-eyebrow"><Sparkles size={12} /> {running ? 'IN PROGRESS' : verdict ? 'CASE CONCLUDED' : 'NEXT STEP'}</span>
                   <h3 className="debate-footer-title">Ready for another case?</h3>
                   <p className="debate-footer-desc">Test another premise, dilemma, or policy decision with three independent AI perspectives.</p>
                 </div>
@@ -591,9 +537,8 @@ export default function Page() {
             <div className="focus-head"><button className="icon-button" onClick={() => setFocused(null)} aria-label="Close focus mode"><X size={19} /></button><div className="focused-title"><FocusIcon size={19} /><div><span className="eyebrow">FOCUSED PERSPECTIVE</span><h2>{focusedAgent.name}</h2></div></div><StatusPill status={statuses[focused]} /></div>
             <div className="focus-switcher">{agents.map(a => <button className={a.role === focused ? 'active' : ''} key={a.role} onClick={() => { setFocused(a.role); setActive(a.role) }}>{a.name}</button>)}</div>
             <div className="focus-content">
-              {statuses[focused] === 'analyzing' ? <div className="analyzing"><span /><span /><span /><p>{focusedAgent.blurb}</p></div>
-                : statuses[focused] === 'error' ? <div className="error-state"><p>{agentErrors[focused] || 'This perspective stopped early.'}</p><button className="retry" onClick={() => { void retry(focused) }}><RefreshCw size={14} /> Retry analysis</button></div>
-                  : <Markdown text={contents[focused]} />}
+              <AgentBody agent={focusedAgent} status={statuses[focused]} content={contents[focused]}
+                errorMessage={agentErrors[focused]} disabled={!canRetry(focused)} onRetry={() => { void retry(focused) }} />
             </div>
           </motion.section>
         </motion.div>

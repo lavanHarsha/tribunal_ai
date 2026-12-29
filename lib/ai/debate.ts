@@ -15,8 +15,7 @@ function log(...args: unknown[]) {
 /**
  * Streams a single agent's analysis, emitting generic events and accumulating
  * the produced text. Per-agent failures are contained: they emit `agent_error`
- * and resolve with whatever partial text arrived, so one bad agent never tears
- * down the whole debate.
+ * and return null. Partial text stays visible but cannot feed later stages.
  *
  * `peers` is supplied only for the Auditor, which cross-checks both sides.
  */
@@ -27,7 +26,7 @@ async function runAgent(
   signal: AbortSignal,
   ctx?: AiContext,
   peers?: PeerArguments,
-): Promise<string> {
+): Promise<string | null> {
   const started = Date.now()
   emit({ type: 'agent_start', agent: role })
   log('agent:start', role)
@@ -50,18 +49,18 @@ async function runAgent(
       emit({ type: 'agent_chunk', agent: role, text: piece })
     }
 
-    if (signal.aborted) return text
+    if (signal.aborted) return null
     if (!text.trim()) throw new Error('Agent produced an empty response.')
 
     emit({ type: 'agent_complete', agent: role })
     log('agent:complete', role, `${Date.now() - started}ms`)
     return text
   } catch (err) {
-    if (signal.aborted) return text
+    if (signal.aborted) return null
     const message = publicErrorMessage(err)
     log('agent:error', role, message)
     emit({ type: 'agent_error', agent: role, message })
-    return text
+    return null
   }
 }
 
@@ -111,7 +110,7 @@ export async function runDebate(
 
   const refined = triage.refined || proposition
   emit({ type: 'proposition_ready', original: proposition, refined, title: triage.title })
-  log('triage:debate', `"${refined.slice(0, 60)}"`)
+  log('triage:debate')
 
   // 2. Advocate and Critic run independently and in parallel.
   const [advocate, critic] = await Promise.all([
@@ -124,18 +123,20 @@ export async function runDebate(
   }
 
   // 3. Auditor sees both arguments and checks them. Runs after the two sides.
+  if (!advocate || !critic) {
+    emit({ type: 'agent_error', agent: 'auditor', message: 'Complete both arguments before running the Auditor.' })
+    emit({ type: 'judge_error', message: 'Verdict unavailable because an argument is incomplete.' })
+    emit({ type: 'done' })
+    return
+  }
   const auditor = await runAgent(refined, 'auditor', emit, signal, ctx, { advocate, critic })
   if (signal.aborted) {
     emit({ type: 'done' })
     return
   }
 
-  const outputs = { advocate, critic, auditor }
-  const hasContent = Object.values(outputs).some((t) => t.trim().length > 0)
-
-  if (!hasContent) {
-    log('debate:judge-skipped', 'no agent output')
-    emit({ type: 'judge_error', message: 'No agent output was available to judge.' })
+  if (!auditor) {
+    emit({ type: 'judge_error', message: 'Verdict unavailable because the audit is incomplete.' })
     emit({ type: 'done' })
     return
   }
@@ -146,7 +147,7 @@ export async function runDebate(
   const judgeStart = Date.now()
 
   try {
-    const verdict = await runJudge(refined, outputs, ctx, signal)
+    const verdict = await runJudge(refined, { advocate, critic, auditor }, ctx, signal)
     if (signal.aborted) {
       emit({ type: 'done' })
       return
